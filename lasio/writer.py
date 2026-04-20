@@ -223,10 +223,12 @@ def write(
             logger.debug("test_fmt = {}".format(test_fmt))
             len_numeric_field += 1
 
+    null_str = str(las.well["NULL"].value) if "NULL" in las.well else ""
+
     def format_data_section_line(n, fmt, l=len_numeric_field, spacing_chars=" "):
         try:
             if np.isnan(n):
-                value = str(las.well["NULL"].value)
+                value = null_str
             else:
                 value = fmt % n
         except TypeError:
@@ -253,15 +255,19 @@ def write(
             left_spacing = spacer
         return left_spacing
 
+    # Precompute per-column formats and spacers (used by both fast and fallback paths).
+    col_fmts = [get_column_fmt(j) for j in range(ncols)]
+    left_spacings = [get_left_spacing(j) for j in range(ncols)]
+
     # Place curve mnemonics in the "~A" line.
     if mnemonics_header:
         # Calculate width of numeric values from the first line,
         header_col_widths = []
         for col_idx in range(ncols):
-            col_fmt = get_column_fmt(col_idx)
-            left_spacing = get_left_spacing(col_idx)
             data_value = format_data_section_line(
-                data_arr[0, col_idx], col_fmt, spacing_chars=left_spacing
+                data_arr[0, col_idx],
+                col_fmts[col_idx],
+                spacing_chars=left_spacings[col_idx],
             )
             header_col_widths.append(len(data_value))
 
@@ -290,35 +296,122 @@ def write(
     else:
         file_object.write((data_section_header + " ").ljust(header_width, "-") + "\n")
 
-    twrapper = textwrap.TextWrapper(width=data_width)
+    warn_v12 = version_section_to_write.VERS == 1.2
+    write_chunk = 10000
+    dtype_kind = data_arr.dtype.kind if nrows > 0 else ""
+    can_fast_path = dtype_kind in ("f", "i", "u") and not wrap
 
-    for i in range(nrows):
-        logger.debug("Writing data array row {} of {}".format(i + 1, nrows))
-        depth_slice = ""
-        for j in range(ncols):
-            col_fmt = get_column_fmt(j)
-            left_spacing = get_left_spacing(j)
-            depth_slice += format_data_section_line(
-                data_arr[i, j], col_fmt, spacing_chars=left_spacing
-            )
+    if can_fast_path:
+        # Fast path: process data in row chunks so peak memory is bounded by
+        # (row_chunk * ncols) formatted strings rather than (nrows * ncols).
+        # Inside each chunk, format columns independently then transpose-join
+        # rows via map("".join, zip(*cols)) at C speed.
+        pad = len_numeric_field
+        dtype_has_nan = dtype_kind == "f"
+        row_chunk = write_chunk
 
-        if wrap:
-            lines = twrapper.wrap(depth_slice)
-            logger.debug(
-                "LASFile.write Wrapped %d lines out of %s" % (len(lines), depth_slice)
-            )
+        if ncols == 0:
+            if nrows > 0:
+                file_object.write("\n" * nrows)
+            line_counter += nrows
         else:
-            lines = [depth_slice]
+            for start in range(0, nrows, row_chunk):
+                end = start + row_chunk
+                if end > nrows:
+                    end = nrows
+                col_strings = []
+                for j in range(ncols):
+                    col = data_arr[start:end, j]
+                    col_fmt = col_fmts[j]
+                    lspace = left_spacings[j]
+                    values = col.tolist()
+                    if dtype_has_nan:
+                        nan_arr = np.isnan(col)
+                        if nan_arr.any():
+                            nan_mask = nan_arr.tolist()
+                            if pad != -1:
+                                formatted = [
+                                    lspace
+                                    + (null_str if nm else col_fmt % v).rjust(pad)
+                                    for v, nm in zip(values, nan_mask)
+                                ]
+                            else:
+                                formatted = [
+                                    lspace + (null_str if nm else col_fmt % v)
+                                    for v, nm in zip(values, nan_mask)
+                                ]
+                        else:
+                            if pad != -1:
+                                formatted = [
+                                    lspace + (col_fmt % v).rjust(pad) for v in values
+                                ]
+                            else:
+                                formatted = [lspace + (col_fmt % v) for v in values]
+                    else:
+                        if pad != -1:
+                            formatted = [
+                                lspace + (col_fmt % v).rjust(pad) for v in values
+                            ]
+                        else:
+                            formatted = [lspace + (col_fmt % v) for v in values]
+                    col_strings.append(formatted)
 
-        for line in lines:
-            if version_section_to_write.VERS == 1.2 and len(line) > 255:
-                logger.warning(
-                    "[v1.2] line #{} has {} chars (>256)".format(
-                        line_counter + 1, len(line)
+                rows = list(map("".join, zip(*col_strings)))
+
+                if warn_v12:
+                    for i, line in enumerate(rows):
+                        if len(line) > 255:
+                            logger.warning(
+                                "[v1.2] line #{} has {} chars (>256)".format(
+                                    line_counter + i + 1, len(line)
+                                )
+                            )
+
+                file_object.write("\n".join(rows) + "\n")
+                line_counter += end - start
+    else:
+        # Fallback path: supports wrap=True and non-numeric dtypes.
+        twrapper = textwrap.TextWrapper(width=data_width)
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
+        buf = []
+        for i in range(nrows):
+            if debug_enabled:
+                logger.debug("Writing data array row {} of {}".format(i + 1, nrows))
+            parts = []
+            for j in range(ncols):
+                parts.append(
+                    format_data_section_line(
+                        data_arr[i, j],
+                        col_fmts[j],
+                        spacing_chars=left_spacings[j],
                     )
                 )
-            file_object.write(line + "\n")
-            line_counter += 1
+            depth_slice = "".join(parts)
+
+            if wrap:
+                lines = twrapper.wrap(depth_slice)
+                if debug_enabled:
+                    logger.debug(
+                        "LASFile.write Wrapped %d lines out of %s"
+                        % (len(lines), depth_slice)
+                    )
+            else:
+                lines = [depth_slice]
+
+            for line in lines:
+                if warn_v12 and len(line) > 255:
+                    logger.warning(
+                        "[v1.2] line #{} has {} chars (>256)".format(
+                            line_counter + 1, len(line)
+                        )
+                    )
+                buf.append(line)
+                line_counter += 1
+                if len(buf) >= write_chunk:
+                    file_object.write("\n".join(buf) + "\n")
+                    buf = []
+        if buf:
+            file_object.write("\n".join(buf) + "\n")
 
 
 def standardize_value(value, unit=None):
